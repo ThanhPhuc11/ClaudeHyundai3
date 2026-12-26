@@ -1,0 +1,10 @@
+# Copy to sdkconfig.local and fill in. sdkconfig.local is only read when
+# sdkconfig does not exist yet, so after editing it run:
+#   rm -f firmware/esp32_mqtt/sdkconfig && idf.py -C firmware/esp32_mqtt build
+# Or use: idf.py -C firmware/esp32_mqtt menuconfig  -> "Relay MQTT bridge (TEST2)"
+CONFIG_RELAY_WIFI_SSID="TEN_WIFI"
+CONFIG_RELAY_WIFI_PASS="MAT_KHAU_WIFI"
+CONFIG_RELAY_MQTT_URI="mqtts://xxxxxxxx.ala.asia-southeast1.emqxsl.com:8883"
+CONFIG_RELAY_MQTT_USER="TEN_USER"
+CONFIG_RELAY_MQTT_PASS="MAT_KHAU_MQTT"
+CONFIG_RELAY_DEVICE_ID="dev1"

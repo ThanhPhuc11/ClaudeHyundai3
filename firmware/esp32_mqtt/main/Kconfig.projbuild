@@ -1,0 +1,29 @@
+menu "Relay MQTT bridge (TEST2)"
+
+    config RELAY_WIFI_SSID
+        string "Wi-Fi SSID (STA)"
+        default ""
+
+    config RELAY_WIFI_PASS
+        string "Wi-Fi password"
+        default ""
+
+    config RELAY_MQTT_URI
+        string "MQTT broker URI"
+        default "mqtts://your-broker.emqxsl.com:8883"
+        help
+            EMQX Cloud Serverless requires TLS: mqtts://<address>:8883
+
+    config RELAY_MQTT_USER
+        string "MQTT username"
+        default ""
+
+    config RELAY_MQTT_PASS
+        string "MQTT password"
+        default ""
+
+    config RELAY_DEVICE_ID
+        string "Device id used in topics relay/<id>/req and relay/<id>/res"
+        default "dev1"
+
+endmenu

@@ -1,0 +1,19 @@
+idf_component_register(
+    SRCS
+        "mqtt_bridge.c"
+        "wifi_sta.c"
+        "usb_cdc.c"
+        "net_cfg.c"
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        esp_wifi
+        esp_netif
+        esp_event
+        nvs_flash
+        esp_tinyusb
+        mqtt
+        esp-tls
+        mbedtls
+        json
+)

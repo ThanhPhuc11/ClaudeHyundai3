@@ -1,0 +1,19 @@
+idf_component_register(
+    SRCS
+        "wire.c"
+        "wifi_ap.c"
+        "usb_cdc.c"
+        "../../src/frame_codec.c"
+        "../../src/http_session.c"
+        "../../src/meta_json.c"
+        "../../src/router.c"
+    INCLUDE_DIRS
+        "."
+        "../../src"
+    REQUIRES
+        esp_wifi
+        esp_netif
+        esp_event
+        nvs_flash
+        esp_tinyusb
+)

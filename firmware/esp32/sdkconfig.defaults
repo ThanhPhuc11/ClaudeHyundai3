@@ -1,0 +1,10 @@
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_TINYUSB_CDC_ENABLED=y
+# USB-Serial-JTAG and TinyUSB share GPIO19/20. Leaving the JTAG console
+# on resets the chip (TG1WDT) as soon as app_main starts USB.
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+# CONFIG_USJ_ENABLE_USB_SERIAL_JTAG is not set
+# This board is 16MB. A 2MB flash line fails the size check.
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
