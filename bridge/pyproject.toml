@@ -1,12 +1,15 @@
 [project]
 name = "relay-bridge"
-version = "0.1.0"
-description = "Windows side of the ESP32 API relay"
+version = "0.2.0"
+description = "ESP32-S3 API relay over EMQX: machine A proxy, machine B runner, dashboard"
 requires-python = ">=3.11"
-dependencies = ["httpx>=0.27", "pyserial>=3.5"]
+dependencies = ["httpx>=0.27", "pyserial>=3.5", "paho-mqtt>=2.0"]
 
 [project.scripts]
 relay-bridge = "relay_bridge.wire:main"
+relay-proxy-a = "relay_bridge.proxy_a:main"
+relay-b = "relay_bridge.machine_b:main"
+relay-dashboard = "relay_bridge.dashboard:main"
 
 [build-system]
 requires = ["setuptools>=68"]

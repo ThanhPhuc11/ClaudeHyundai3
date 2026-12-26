@@ -20,7 +20,9 @@ Máy A đặt `ANTHROPIC_BASE_URL=http://192.168.4.1` và một khóa giả. Má
 | `contract` | Vector khung tin dùng chung cho test C và Python. |
 | `bridge` | Chương trình máy B: đọc USB, gọi HTTPS, trả frame. |
 | `tests/e2e` | Một đường đầy đủ qua `sim_main`, và một test phần cứng bị bỏ qua nếu không có mạch. |
-| `TEST1` | Bài thử điện thoại và Mac. Mac trả chữ cố định, không gọi API. |
+| `firmware/esp32_mqtt` | Firmware ESP-IDF chạy thật qua EMQX: WiFi STA + `esp-mqtt` TLS 8883 + USB CDC + NVS cấu hình WiFi/SIM. |
+| `TEST1` | Bài thử điện thoại và Mac (chế độ AP). Mac trả chữ cố định, không gọi API. |
+| `TEST2` | Bộ test EMQX (simulator 2A, shim trỏ sang `relay_bridge.*`, test dashboard và `spool/` cho chế độ agent). |
 
 Ba chỗ ghép, không có bộ đăng ký module:
 
@@ -247,6 +249,76 @@ Firmware đã nạp rồi thì:
 
 Lúc này chỉ cắm ổ USB native.
 
-## Chưa xong
+## Giai đoạn TEST2 và bản chạy thật qua EMQX
 
-Chưa thử Claude Code với HTTP/1.1. Claude Code có thể đòi HTTPS hoặc HTTP/2. Chưa thử máy B Windows với API thật. Chưa có SIM, TLS trên ESP32, hàng đợi, hay thử lại. Ai đã vào WiFi `relay-ap` thì dùng được khóa trên máy B.
+Luồng chạy thật qua internet thay WiFi SoftAP bằng EMQX Cloud Serverless (MQTT over TLS 8883):
+
+```
+máy A (Claude Code) --HTTP/1.1--> relay-proxy-a --MQTT TLS 8883--> EMQX Cloud --WiFi STA / SIM--> ESP32-S3 --Native USB (REL1)--> relay-b (máy B, đa luồng) --HTTPS--> API
+```
+
+Phần lõi khung tin `REL1`, USB CDC và nguyên tắc giữ khóa API trên máy B giữ nguyên. Hai điểm thay đổi chính là:
+
+1. **ESP32-S3 (`firmware/esp32_mqtt`)** chạy WiFi STA + `esp-mqtt` (TLS 8883 với CA bundle của ESP-IDF), chuyển tiếp khung `REL1` hai chiều giữa `relay/<device_id>/req`, `relay/<device_id>/res` (QoS 1) và cổng native USB. Chiều lên EMQX gom buffer ~120 ms (hoặc 4 KB) để nằm dưới trần 10 publish/giây của gói EMQX Serverless.
+2. **Cấu hình mạng trực tiếp qua USB**: thêm hai loại khung điều khiển `REL1` nội bộ (`type 8 = CTRL_CMD`, `type 9 = CTRL_STATUS`, `req_id = 0`) chạy trên chính cổng native USB, không đẩy lên EMQX. Firmware lưu `uplink` (`wifi`/`sim`), `wifi_ssid`, `wifi_pass`, `sim_apn` vào NVS (`relay_cfg`) và luôn mở USB lúc khởi động — đổi WiFi từ web xong là kết nối ngay không cần nạp lại mạch.
+
+### Các lệnh chính (đã đưa vào `bridge/`)
+
+Sau khi cài editable (`pip install -e bridge`), `.venv/bin` có 4 lệnh:
+
+- `relay-proxy-a`: proxy HTTP/1.1 cho máy A (mặc định `127.0.0.1:8080`, gom batch ~120 ms / 8 KB, đọc `.env` ở gốc repo hoặc `TEST2/.env`).
+- `relay-b`: chương trình máy B, hỗ trợ `--base-url https://api.anthropic.com` (chạy thật với `RELAY_API_KEY`), `--mock`, `--agent` (spool `TEST2/spool/` hỗ trợ chuẩn Anthropic SSE + `tool_use`/`tool_result`), `--tcp-port` (simulator 2A) và `--ctrl-port 18099`. Tự tìm cổng native USB theo VID `0x303A` trên cả macOS (`/dev/cu.usbmodem...`) lẫn Windows (`COMx`, tự thêm tiền tố `\\.\` cho COM10+), tự đóng và mở lại cổng khi rút/cắm lại dây USB.
+- `relay-dashboard`: web quản trị cục bộ tại `http://127.0.0.1:8088`, tự quản lý `relay-proxy-a` và `relay-b`, hiển thị lưới **4 ô luồng dữ liệu thực tế** (mới nhất ở trên cùng: `A ⇄ EMQX`, `EMQX ⇄ ESP32`, `ESP32 ⇄ B (USB)`, `B ⇄ Agent/API`) và thẻ **Kết nối mạng ESP32 (Uplink)** gồm tab **Wi-Fi** (nhập tay SSID/mật khẩu, Quét Wi-Fi, Kết nối) và tab **SIM Data 4G (lắp sau)** (chọn sẵn APN Viettel/VinaPhone/MobiFone).
+- `relay-bridge`: giữ nguyên lệnh gốc cho chế độ tối giản.
+
+Các file `TEST2/proxy_a.py`, `TEST2/run_b.py`, `TEST2/dashboard.py`, `TEST2/mqtt_common.py` hiện là shim gọi thẳng sang `relay_bridge.*` để không gãy lệnh cũ.
+
+### Đa luồng ở `session.py`
+
+`bridge/src/relay_bridge/session.py` đã chuyển sang xử lý song song theo từng `req_id` (`ThreadPoolExecutor`, mặc định `max_workers=8`). Vòng đọc không còn bị nghẽn bởi một request chậm (`head-of-line blocking`); mọi lần ghi frame ra link đều đi qua khóa `threading.Lock` (`_FrameWriter`), và khi nhận frame `ERROR` cho một `req_id`, worker đang chạy request đó dừng gửi thêm frame.
+
+### Cấu hình Claude Code CLI trên máy A
+
+Trong chế độ tương tác, nên dùng `ANTHROPIC_AUTH_TOKEN` thay cho `ANTHROPIC_API_KEY` để bỏ qua bước duyệt key thủ công và tránh rơi về profile đăng nhập cũ. Có thể truyền qua biến môi trường hoặc đặt khối `"env"` trong `~/.claude/settings.json`:
+
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=fake-token claude
+```
+
+Đầu máy B tự xóa cả `Authorization` lẫn `x-api-key` từ máy A trước khi gắn `RELAY_API_KEY`.
+
+### Build, nạp `firmware/esp32_mqtt` và chạy test
+
+Build firmware EMQX (từ gốc repo):
+
+```bash
+mkdir -p /tmp/py314 && ln -sf /opt/homebrew/bin/python3.14 /tmp/py314/python3
+bash -lc 'export PATH="/tmp/py314:$PATH"; hash -r; source /Users/phucmt/esp/esp-idf/export.sh && cd ~/Desktop/AI/ClaudeHyundai3 && idf.py -C firmware/esp32_mqtt build'
+```
+
+Nạp qua cổng UART (CH343, dùng `--flash_size detect`, không dùng 2 MB):
+
+```bash
+/Users/phucmt/.espressif/python_env/idf5.4_py3.14_env/bin/python -m esptool   --chip esp32s3 -p /dev/cu.usbmodem5AB90441531 -b 460800   --before default_reset --after hard_reset write_flash   --flash_mode dio --flash_freq 80m --flash_size detect   0x0 firmware/esp32_mqtt/build/bootloader/bootloader.bin   0x8000 firmware/esp32_mqtt/build/partition_table/partition-table.bin   0x10000 firmware/esp32_mqtt/build/relay_mqtt.bin
+```
+
+Chạy toàn bộ test Python (hiện 59 passed, 1 skipped):
+
+```bash
+.venv/bin/pytest bridge/tests tests/e2e TEST2/test_test2.py TEST2/test_dashboard.py -q
+```
+
+Xem thêm hướng dẫn chạy nhanh trên macOS và Windows trong `README.md`.
+
+## Đã xong & Chưa xong
+
+**Đã xong:**
+- Chạy thông suốt `A (Claude Code CLI) <-> EMQX Cloud Serverless (TLS 8883) <-> ESP32-S3 thật <-> Native USB <-> B (macOS)`, gồm cả SSE streaming và `tool_use` / `tool_result`.
+- Đa luồng `session.py` (không nghẽn tuần tự), tự phục hồi khi rút/cắm lại USB, hỗ trợ cổng `\.\COM10+` trên Windows.
+- Dashboard 4 ô luồng dữ liệu thực tế và đổi Wi-Fi / lưu cấu hình SIM vào NVS trực tiếp qua USB không cần nạp lại mạch.
+
+**Chưa xong:**
+- Chưa test máy B **Windows** thật với Anthropic API thật (`RELAY_API_KEY`).
+- Chưa lắp phần cứng **mạch SIM 4G/LTE** và viết driver PPP/AT modem cho ESP32 (phần giao diện web + lưu APN vào NVS đã sẵn sàng).
+- Chưa cấu hình phân quyền ACL theo topic trên EMQX Cloud (hiện ai biết user/pass và `device_id` đều publish được vào `relay/<device_id>/req`).
+- Chưa có cơ chế tự retry/xếp hàng khi mất kết nối mạng giữa chừng (ngoài auto-reconnect của Wi-Fi, MQTT và USB).

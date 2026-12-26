@@ -16,3 +16,10 @@ firmware/esp32_mqtt/managed_components/
 TEST2/.env
 TEST2/spool/
 claudetest111/.playwright-mcp/
+.env
+firmware/*/sdkconfig
+firmware/*/sdkconfig.local
+firmware/*/build/
+backup-*/
+__pycache__/
+*.bak
