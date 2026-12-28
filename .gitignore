@@ -13,6 +13,7 @@ firmware/esp32_mqtt/managed_components/
 .pytest_cache/
 *.pyc
 .venv/
+*.egg-info/
 TEST2/.env
 TEST2/spool/
 claudetest111/.playwright-mcp/

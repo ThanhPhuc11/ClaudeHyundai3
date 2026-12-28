@@ -24,7 +24,7 @@ from relay_bridge.frame_codec import (
 from relay_bridge.key_policy import apply as apply_key
 from relay_bridge.url_map import build as build_url
 
-BODY_MAX = 1024 * 1024
+BODY_MAX = 20 * 1024 * 1024  # 20 MiB, same cap as proxy_a
 DEFAULT_MAX_WORKERS = 8
 _HOP = {
     "connection",

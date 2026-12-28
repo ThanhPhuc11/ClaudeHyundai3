@@ -71,7 +71,11 @@ def flow_log(text):
     print(f"[flow:a_emqx] {text}", flush=True)
 
 
-BODY_MAX = 1024 * 1024
+# Bytes per MQTT publish toward EMQX (at most ~8 publishes/s). The ESP32-S3 firmware now
+# uses esp-mqtt buffer.size = 32768; 30 KiB leaves ~2 KiB headroom for the MQTT topic +
+# fixed header so each publish fits in one unfragmented receive buffer.
+BATCH_BYTES = 30 * 1024
+BODY_MAX = 20 * 1024 * 1024  # 20 MiB: several base64 Retina screenshots + system prompt/tools
 HEAD_MAX = 64 * 1024
 
 _REASONS = {
@@ -85,6 +89,124 @@ _REASONS = {
 _RESP_HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade",
              "proxy-connection", "content-length"}
 _NO_BODY_STATUS = lambda s: s in (204, 304) or 100 <= s < 200
+
+
+# ---------------------------------------------------------------- image compression
+# Claude downsizes images to a long edge of ~1568 px anyway, so shrinking large
+# base64 images here (and re-encoding as JPEG) cuts the bytes pushed through
+# EMQX -> ESP32 -> USB a lot without losing anything the model would see.
+IMAGE_MAX_DIM = 1568
+IMAGE_QUALITY = 85
+IMAGE_MIN_BYTES = 100 * 1024
+
+
+def _is_messages_path(path: str) -> bool:
+    p = path.rstrip("/")
+    return p.endswith("/v1/messages") or p.endswith("/messages")
+
+
+def _flatten_to_rgb(img):
+    from PIL import Image
+
+    has_alpha = img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info)
+    if has_alpha:
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        return bg
+    if img.mode != "RGB":
+        return img.convert("RGB")
+    return img
+
+
+def _compress_one(block, max_dim, quality, min_bytes, notes):
+    """Rewrite one image block in place if a smaller JPEG can be made. Returns True if changed."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    if not isinstance(block, dict) or block.get("type") != "image":
+        return False
+    src = block.get("source")
+    if not isinstance(src, dict) or src.get("type") != "base64" or not isinstance(src.get("data"), str):
+        return False
+    try:
+        raw = base64.b64decode(src["data"], validate=False)
+    except Exception:
+        return False
+    if not raw:
+        return False
+    try:
+        img = Image.open(io.BytesIO(raw))
+        w, h = img.size
+        fmt = (img.format or "?").upper()
+        if len(raw) < min_bytes and max(w, h) <= max_dim:
+            return False
+        img.load()
+    except Exception:
+        return False
+    try:
+        out = img
+        if max(w, h) > max_dim:
+            scale = max_dim / float(max(w, h))
+            nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+            out = img.resize((nw, nh), Image.Resampling.LANCZOS)
+        out = _flatten_to_rgb(out)
+        buf = io.BytesIO()
+        out.save(buf, format="JPEG", quality=quality, optimize=True)
+        jpg = buf.getvalue()
+    except Exception:
+        return False
+    if len(jpg) >= len(raw):
+        return False
+    src["data"] = base64.b64encode(jpg).decode("ascii")
+    src["media_type"] = "image/jpeg"
+    notes.append(f"{w}x{h} {fmt} {len(raw) // 1024} KB -> {out.size[0]}x{out.size[1]} JPEG {len(jpg) // 1024} KB")
+    return True
+
+
+def _iter_image_blocks(doc):
+    msgs = doc.get("messages") if isinstance(doc, dict) else None
+    if not isinstance(msgs, list):
+        return
+    for msg in msgs:
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            yield block
+            if isinstance(block, dict) and block.get("type") == "tool_result" and isinstance(block.get("content"), list):
+                for inner in block["content"]:
+                    yield inner
+
+
+def compress_anthropic_images(body: bytes, max_dim: int = IMAGE_MAX_DIM, quality: int = IMAGE_QUALITY,
+                              min_bytes: int = IMAGE_MIN_BYTES, notes=None) -> bytes:
+    """Shrink large base64 images in a /v1/messages JSON body. Never raises; returns body unchanged on any problem."""
+    try:
+        import PIL  # noqa: F401
+    except Exception:
+        return body
+    try:
+        if not body or b'"image"' not in body:
+            return body
+        doc = json.loads(body.decode("utf-8"))
+        if not isinstance(doc, dict):
+            return body
+        found = [] if notes is None else notes
+        changed = False
+        for block in _iter_image_blocks(doc):
+            try:
+                if _compress_one(block, max_dim, quality, min_bytes, found):
+                    changed = True
+            except Exception:
+                continue
+        if not changed:
+            return body
+        return json.dumps(doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    except Exception:
+        return body
 
 
 class HttpError(Exception):
@@ -285,7 +407,7 @@ class CtrlFrameFilter:
 class Relay:
     """MQTT side: publishes batched REL1 bytes to req, routes res frames by req_id."""
 
-    def __init__(self, client, device_id, batch_bytes=8192, batch_window=0.120):
+    def __init__(self, client, device_id, batch_bytes=BATCH_BYTES, batch_window=0.120):
         self.client = client
         self.req_topic, self.res_topic = topics(device_id)
         self.connected = threading.Event()
@@ -442,6 +564,19 @@ class ProxyHandler(socketserver.BaseRequestHandler):
                 method, target, version, headers = parse_head(head)
                 path, query = split_target(target)
                 body = read_body(conn, method, headers, version)
+                if method.upper() == "POST" and body and _is_messages_path(path) \
+                        and getattr(self.server, "compress_images", True):
+                    notes = []
+                    new_body = compress_anthropic_images(
+                        body, self.server.image_max_dim, self.server.image_quality, notes=notes)
+                    if new_body is not body:
+                        headers = [(n, str(len(new_body)) if n.lower() == "content-length" else v)
+                                   for n, v in headers]
+                        msg = (f"nen anh: body {len(body) // 1024} KB -> {len(new_body) // 1024} KB ("
+                               + "; ".join(notes) + ")")
+                        print(f"[proxy-a] {msg}", flush=True)
+                        flow_log(msg)
+                        body = new_body
             except HttpError as exc:
                 send_simple(sock, exc.status, exc.message)
                 return
@@ -559,10 +694,14 @@ class ProxyServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, addr, relay, response_timeout=600.0):
+    def __init__(self, addr, relay, response_timeout=600.0, compress_images=True,
+                 image_max_dim=IMAGE_MAX_DIM, image_quality=IMAGE_QUALITY):
         super().__init__(addr, ProxyHandler)
         self.relay = relay
         self.response_timeout = response_timeout
+        self.compress_images = compress_images
+        self.image_max_dim = image_max_dim
+        self.image_quality = image_quality
 
 
 def build_parser():
@@ -570,9 +709,13 @@ def build_parser():
     parser.add_argument("--listen", default="127.0.0.1:8080")
     add_mqtt_args(parser)
     parser.add_argument("--batch-ms", type=float, default=120.0)
-    parser.add_argument("--batch-bytes", type=int, default=8192)
+    parser.add_argument("--batch-bytes", type=int, default=BATCH_BYTES)
     parser.add_argument("--response-timeout", type=float, default=600.0)
     parser.add_argument("--client-id", default=None)
+    parser.add_argument("--no-compress-images", action="store_true",
+                        help="forward base64 images unchanged (default: shrink large images to JPEG)")
+    parser.add_argument("--image-max-dim", type=int, default=IMAGE_MAX_DIM)
+    parser.add_argument("--image-quality", type=int, default=IMAGE_QUALITY)
     return parser
 
 
@@ -587,9 +730,12 @@ def main(argv=None):
     relay = Relay(client, args.device_id, batch_bytes=args.batch_bytes, batch_window=args.batch_ms / 1000.0)
     client.connect(args.broker, args.port, keepalive=60)
     client.loop_start()
-    server = ProxyServer((host or "127.0.0.1", int(port_text)), relay, args.response_timeout)
+    server = ProxyServer((host or "127.0.0.1", int(port_text)), relay, args.response_timeout,
+                         compress_images=not args.no_compress_images,
+                         image_max_dim=args.image_max_dim, image_quality=args.image_quality)
     print(f"[proxy-a] listening on http://{host}:{port_text}  broker={args.broker}:{args.port} "
-          f"tls={args.tls} req={relay.req_topic} res={relay.res_topic}", flush=True)
+          f"tls={args.tls} req={relay.req_topic} res={relay.res_topic} "
+          f"compress_images={server.compress_images}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

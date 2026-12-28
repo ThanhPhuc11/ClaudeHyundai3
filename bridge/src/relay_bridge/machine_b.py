@@ -235,6 +235,16 @@ def open_serial(port):
     raise last
 
 
+MOCK_ECHO_MAX = 4096
+
+
+def _mock_echo(body):
+    """Echo the request body, clipped so a multi-MB image is not sent back over the slow B -> A path."""
+    if len(body) <= MOCK_ECHO_MAX:
+        return body.decode("utf-8", "replace")
+    return body[:MOCK_ECHO_MAX].decode("utf-8", "replace") + f"... (cat bot, tong {len(body)} bytes)"
+
+
 class MockUpstream:
     """Fixed/echo reply. /stream (or any path ending in /stream) returns SSE events."""
 
@@ -270,7 +280,7 @@ class MockUpstream:
             "TEST2 mock ok\n"
             f"method: {method}\n"
             f"url: {url}\n"
-            f"body ({len(body)} bytes): {body.decode('utf-8', 'replace')}\n"
+            f"body ({len(body)} bytes): {_mock_echo(body)}\n"
         ).encode()
         on_head(200, [("content-type", "text/plain; charset=utf-8")])
         on_chunk(text)
@@ -298,8 +308,45 @@ def _content_text(content):
                     parts.append(block["text"])
                 elif block.get("type") == "tool_result":
                     parts.append(_content_text(block.get("content")))
+                elif block.get("type") == "image":
+                    parts.append(_image_note(block))
         return "\n".join(p for p in parts if p)
     return ""
+
+
+def _image_note(block):
+    """Short placeholder for an image block; never includes the base64 data."""
+    src = block.get("source") if isinstance(block, dict) else None
+    if not isinstance(src, dict):
+        return "[image]"
+    media = src.get("media_type") or src.get("type") or "?"
+    data = src.get("data")
+    if isinstance(data, str):
+        raw = len(data) * 3 // 4
+        size = f"{raw / 1024:.0f} KB" if raw < 1024 * 1024 else f"{raw / (1024 * 1024):.2f} MB"
+        return f"[image {media}, ~{size}]"
+    if src.get("type") == "url":
+        return f"[image url {str(src.get('url'))[:120]}]"
+    return f"[image {media}]"
+
+
+def count_images(messages):
+    """Number of image blocks (including images inside tool_result content) in all messages."""
+    n = 0
+    if not isinstance(messages, list):
+        return 0
+    for msg in messages:
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            continue
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "image":
+                n += 1
+            elif b.get("type") == "tool_result" and isinstance(b.get("content"), list):
+                n += sum(1 for x in b["content"] if isinstance(x, dict) and x.get("type") == "image")
+    return n
 
 
 def latest_user_text(messages):
@@ -357,6 +404,8 @@ def _tool_result_preview(content, limit=300):
             elif isinstance(b, dict):
                 if isinstance(b.get("text"), str):
                     parts.append(b["text"])
+                elif b.get("type") == "image":
+                    parts.append(_image_note(b))
                 else:
                     parts.append(json.dumps(b, ensure_ascii=False))
         text = "\n".join(parts)
@@ -611,9 +660,10 @@ class AgentUpstream:
             "tool_choice": req.get("tool_choice"),
             "has_tool_result": has_tool_result,
             "latest_tool_results": tool_results,
+            "image_count": count_images(messages),
         })
         print(f"[agent-b] waiting reply for {req_id} model={req_model} stream={stream} tools={len(tools)} "
-              f"tool_result={has_tool_result} prompt={preview}", flush=True)
+              f"tool_result={has_tool_result} images={count_images(messages)} body={len(body)} bytes prompt={preview}", flush=True)
         t0 = time.monotonic()
         if has_tool_result:
             flow_print("b_upstream", f"-> Agent B nhan tool_result ({len(tool_results)} ket qua) cho {req_id} "

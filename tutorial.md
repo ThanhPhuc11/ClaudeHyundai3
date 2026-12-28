@@ -266,12 +266,23 @@ Phần lõi khung tin `REL1`, USB CDC và nguyên tắc giữ khóa API trên m�
 
 Sau khi cài editable (`pip install -e bridge`), `.venv/bin` có 4 lệnh:
 
-- `relay-proxy-a`: proxy HTTP/1.1 cho máy A (mặc định `127.0.0.1:8080`, gom batch ~120 ms / 8 KB, đọc `.env` ở gốc repo hoặc `TEST2/.env`).
+- `relay-proxy-a`: proxy HTTP/1.1 cho máy A (mặc định `127.0.0.1:8080`, gom batch ~120 ms / 30 KiB (`--batch-bytes`, mặc định 30720), đọc `.env` ở gốc repo hoặc `TEST2/.env`).
 - `relay-b`: chương trình máy B, hỗ trợ `--base-url https://api.anthropic.com` (chạy thật với `RELAY_API_KEY`), `--mock`, `--agent` (spool `TEST2/spool/` hỗ trợ chuẩn Anthropic SSE + `tool_use`/`tool_result`), `--tcp-port` (simulator 2A) và `--ctrl-port 18099`. Tự tìm cổng native USB theo VID `0x303A` trên cả macOS (`/dev/cu.usbmodem...`) lẫn Windows (`COMx`, tự thêm tiền tố `\\.\` cho COM10+), tự đóng và mở lại cổng khi rút/cắm lại dây USB.
 - `relay-dashboard`: web quản trị cục bộ tại `http://127.0.0.1:8088`, tự quản lý `relay-proxy-a` và `relay-b`, hiển thị lưới **4 ô luồng dữ liệu thực tế** (mới nhất ở trên cùng: `A ⇄ EMQX`, `EMQX ⇄ ESP32`, `ESP32 ⇄ B (USB)`, `B ⇄ Agent/API`) và thẻ **Kết nối mạng ESP32 (Uplink)** gồm tab **Wi-Fi** (nhập tay SSID/mật khẩu, Quét Wi-Fi, Kết nối) và tab **SIM Data 4G (lắp sau)** (chọn sẵn APN Viettel/VinaPhone/MobiFone).
 - `relay-bridge`: giữ nguyên lệnh gốc cho chế độ tối giản.
 
 Các file `TEST2/proxy_a.py`, `TEST2/run_b.py`, `TEST2/dashboard.py`, `TEST2/mqtt_common.py` hiện là shim gọi thẳng sang `relay_bridge.*` để không gãy lệnh cũ.
+
+### Ảnh lớn và tốc độ truyền (đã kiểm chứng trên mạch thật)
+
+- **Giới hạn body 20 MiB**: `BODY_MAX` trong `bridge/src/relay_bridge/proxy_a.py` và `session.py` nâng từ 1 MiB lên 20 MiB (`20 * 1024 * 1024`), đủ cho nhiều ảnh chụp màn hình Retina dạng base64 kèm system prompt/tools. Body lớn hơn bị trả HTTP 413. Ô gửi thử của dashboard (`REQ_BODY_MAX`) nhận tới 32 MiB vì body 20 MiB nằm trong JSON còn phình thêm.
+- **Tự nén ảnh trong `proxy_a.py`**: với `POST /v1/messages`, các ảnh base64 lớn (kể cả ảnh nằm trong `tool_result`) được thu nhỏ về cạnh dài tối đa 1568 px và mã hóa lại thành JPEG chất lượng 85 bằng Pillow; vùng trong suốt được đặt lên nền trắng. Chỉ thay ảnh khi bản JPEG nhỏ hơn bản gốc; ảnh nhỏ, ảnh lỗi hoặc body không phải JSON được giữ nguyên. Nếu thiếu Pillow thì ảnh đi qua nguyên vẹn. Các cờ dòng lệnh: `--no-compress-images` (tắt nén), `--image-max-dim` (mặc định 1568), `--image-quality` (mặc định 85). `Content-Length` được cập nhật theo body sau khi nén.
+- **Buffer firmware ESP32-S3 lớn hơn** (`firmware/esp32_mqtt`): `esp-mqtt` nhận 32 KiB (`MQTT_RX_BUFFER 32768`) và gửi 8 KiB (`MQTT_TX_BUFFER 8192`); TinyUSB CDC RX/TX 4 KiB (`CONFIG_TINYUSB_CDC_RX_BUFSIZE=4096`, `CONFIG_TINYUSB_CDC_TX_BUFSIZE=4096` trong `sdkconfig.defaults`), và mỗi lần ghi USB dùng tối đa 4 KiB thay vì 512 byte. Log lúc kết nối MQTT in `mqtt rx buf=... tx buf=...` cùng heap còn trống.
+- **Gom gói 30 KiB ở `proxy_a.py`**: `BATCH_BYTES = 30 * 1024`, vừa trong buffer nhận 32 KiB của ESP32 (chừa ~2 KiB cho topic và header MQTT).
+- **Kết quả đo trên ESP32-S3 thật**: ảnh chụp màn hình Retina `2880×1800` (PNG 1,18 MB) được nén còn JPEG ~148 KB (`1568×980`), đi trong 7 gói 30 KiB, khứ hồi khoảng **4,8 giây** (trước đó khoảng 66,6 giây). Văn bản thô 300 KB không nén đi trong 11 gói, khứ hồi khoảng 6,0 giây (~50 KB/s), khớp SHA-256.
+- **Máy B**: chế độ `--agent` ghi `image_count` vào file spool và thay dữ liệu ảnh bằng ghi chú ngắn `[image ...]` trong phần xem trước (không log base64); chế độ `--mock` chỉ vọng lại tối đa 4 KiB đầu của body lớn.
+- **Dashboard**: `MqttMonitor` import `mqtt_common` theo đường dẫn tương đối trong package, nên ô theo dõi EMQX hoạt động khi chạy bằng lệnh `relay-dashboard`.
+- **Thư viện**: `pillow>=10` được khai báo trong `bridge/pyproject.toml` cùng `paho-mqtt`, và được cài tự động khi chạy `.venv/bin/pip install -e bridge`.
 
 ### Đa luồng ở `session.py`
 
@@ -302,7 +313,7 @@ Nạp qua cổng UART (CH343, dùng `--flash_size detect`, không dùng 2 MB):
 /Users/phucmt/.espressif/python_env/idf5.4_py3.14_env/bin/python -m esptool   --chip esp32s3 -p /dev/cu.usbmodem5AB90441531 -b 460800   --before default_reset --after hard_reset write_flash   --flash_mode dio --flash_freq 80m --flash_size detect   0x0 firmware/esp32_mqtt/build/bootloader/bootloader.bin   0x8000 firmware/esp32_mqtt/build/partition_table/partition-table.bin   0x10000 firmware/esp32_mqtt/build/relay_mqtt.bin
 ```
 
-Chạy toàn bộ test Python (hiện 59 passed, 1 skipped):
+Chạy toàn bộ test Python:
 
 ```bash
 .venv/bin/pytest bridge/tests tests/e2e TEST2/test_test2.py TEST2/test_dashboard.py -q
@@ -316,6 +327,7 @@ Xem thêm hướng dẫn chạy nhanh trên macOS và Windows trong `README.md`.
 - Chạy thông suốt `A (Claude Code CLI) <-> EMQX Cloud Serverless (TLS 8883) <-> ESP32-S3 thật <-> Native USB <-> B (macOS)`, gồm cả SSE streaming và `tool_use` / `tool_result`.
 - Đa luồng `session.py` (không nghẽn tuần tự), tự phục hồi khi rút/cắm lại USB, hỗ trợ cổng `\.\COM10+` trên Windows.
 - Dashboard 4 ô luồng dữ liệu thực tế và đổi Wi-Fi / lưu cấu hình SIM vào NVS trực tiếp qua USB không cần nạp lại mạch.
+- Ảnh lớn tới 20 MiB, tự nén ảnh trong `proxy_a.py`, buffer ESP32-S3 32 KiB và gói MQTT 30 KiB: ảnh chụp màn hình Retina khứ hồi khoảng 4,8 giây. Các test cho phần này nằm trong `bridge/tests/test_mqtt_relay.py`.
 
 **Chưa xong:**
 - Chưa test máy B **Windows** thật với Anthropic API thật (`RELAY_API_KEY`).

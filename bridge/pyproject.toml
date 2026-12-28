@@ -3,7 +3,7 @@ name = "relay-bridge"
 version = "0.2.0"
 description = "ESP32-S3 API relay over EMQX: machine A proxy, machine B runner, dashboard"
 requires-python = ">=3.11"
-dependencies = ["httpx>=0.27", "pyserial>=3.5", "paho-mqtt>=2.0"]
+dependencies = ["httpx>=0.27", "pyserial>=3.5", "paho-mqtt>=2.0", "pillow>=10"]
 
 [project.scripts]
 relay-bridge = "relay_bridge.wire:main"

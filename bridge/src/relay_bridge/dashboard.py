@@ -40,7 +40,7 @@ NATIVE_VID = 0x303A
 LOG_MAX = 500
 HISTORY_MAX = 200
 BODY_STORE_MAX = 256 * 1024
-REQ_BODY_MAX = 4 * 1024 * 1024
+REQ_BODY_MAX = 32 * 1024 * 1024  # dashboard tester may carry a 20 MiB relay body as JSON
 SECRET_KEYS = ("EMQX_PASSWORD", "RELAY_API_KEY")
 
 
@@ -506,7 +506,7 @@ class MqttMonitor:
             self.state = {"enabled": False, "connected": False, "detail": "thieu EMQX_HOST"}
             return
         try:
-            from mqtt_common import make_client, reason_failed
+            from .mqtt_common import make_client, reason_failed
         except Exception as exc:
             self.state = {"enabled": False, "connected": False, "detail": f"loi import: {type(exc).__name__}"}
             return

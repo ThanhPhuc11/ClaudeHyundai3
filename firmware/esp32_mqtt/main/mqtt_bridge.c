@@ -26,6 +26,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -36,6 +37,11 @@
 static const char *TAG = "relay_mqtt";
 
 #define BATCH_FLUSH_BYTES 4096
+/* USB CDC write chunk: matches CONFIG_TINYUSB_CDC_TX_BUFSIZE (4096). */
+#define USB_WRITE_CHUNK 4096
+/* esp-mqtt buffers: 32 KiB RX so 32 KiB publishes arrive whole; 8 KiB TX is enough for B -> A. */
+#define MQTT_RX_BUFFER 32768
+#define MQTT_TX_BUFFER 8192
 #define BATCH_CAP 8192
 #define BATCH_WINDOW_US (120 * 1000)
 #define MIN_PUB_GAP_US (120 * 1000)
@@ -74,11 +80,11 @@ static void usb_write_all(const uint8_t *data, size_t n) {
     }
     while (off < n) {
         size_t wrote = 0;
-        /* usb_cdc write sends in <=512 byte pieces and reports failure only
+        /* usb_cdc write queues up to USB_WRITE_CHUNK bytes and reports failure only
            when nothing could be queued, so retry the remainder safely. */
         size_t take = n - off;
-        if (take > 512) {
-            take = 512;
+        if (take > USB_WRITE_CHUNK) {
+            take = USB_WRITE_CHUNK;
         }
         if (usb.write(usb.ctx, data + off, take, &wrote) == 0) {
             off += take;
@@ -89,7 +95,7 @@ static void usb_write_all(const uint8_t *data, size_t n) {
             ESP_LOGW(TAG, "usb write stalled, dropped %u bytes", (unsigned)(n - off));
             break;
         }
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(10) > 0 ? pdMS_TO_TICKS(10) : 1);
     }
     if (usb_tx_lock) {
         xSemaphoreGive(usb_tx_lock);
@@ -104,7 +110,9 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     case MQTT_EVENT_CONNECTED: {
         int msg_id = esp_mqtt_client_subscribe(mqtt, topic_req, 1);
         mqtt_up = true;
-        ESP_LOGI(TAG, "MQTT connected, subscribe %s msg_id=%d", topic_req, msg_id);
+        ESP_LOGI(TAG, "MQTT connected, subscribe %s msg_id=%d, mqtt rx buf=%d tx buf=%d, free heap=%u min free=%u",
+                 topic_req, msg_id, MQTT_RX_BUFFER, MQTT_TX_BUFFER,
+                 (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size());
         break;
     }
     case MQTT_EVENT_DISCONNECTED:
@@ -144,8 +152,8 @@ static void mqtt_start_once(void) {
     cfg.credentials.username = CONFIG_RELAY_MQTT_USER;
     cfg.credentials.authentication.password = CONFIG_RELAY_MQTT_PASS;
     cfg.credentials.client_id = client_id;
-    cfg.buffer.size = 8192;
-    cfg.buffer.out_size = 8192;
+    cfg.buffer.size = MQTT_RX_BUFFER;
+    cfg.buffer.out_size = MQTT_TX_BUFFER;
     cfg.session.keepalive = 60;
     mqtt = esp_mqtt_client_init(&cfg);
     if (mqtt == NULL) {

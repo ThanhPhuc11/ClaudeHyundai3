@@ -6,6 +6,7 @@
 #include "freertos/stream_buffer.h"
 #include "tinyusb.h"
 #include "tusb_cdc_acm.h"
+#include "sdkconfig.h"
 
 #define RX_STREAM 8192
 
@@ -65,8 +66,8 @@ static int usb_write(void *ctx, const uint8_t *data, size_t n, size_t *wrote) {
     while (off < n) {
         size_t take = n - off;
         size_t queued;
-        if (take > 512) {
-            take = 512;
+        if (take > CONFIG_TINYUSB_CDC_TX_BUFSIZE) {
+            take = CONFIG_TINYUSB_CDC_TX_BUFSIZE;
         }
         queued = tinyusb_cdcacm_write_queue(TINYUSB_CDC_ACM_0, data + off, take);
         if (queued == 0) {

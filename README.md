@@ -21,6 +21,7 @@ cd ~/Desktop/AI/ClaudeHyundai3
 python3 -m venv .venv
 .venv/bin/pip install setuptools
 .venv/bin/pip install -e bridge          # cài relay-proxy-a, relay-b, relay-dashboard, relay-bridge
+                                         # (tự cài httpx, pyserial, paho-mqtt, pillow>=10)
 cp .env.example .env && chmod 600 .env   # điền EMQX_HOST, EMQX_USERNAME, EMQX_PASSWORD
 ```
 
@@ -35,6 +36,9 @@ File `.env` ở thư mục gốc được đọc trước; nếu không có thì
 .venv/bin/relay-proxy-a --listen 127.0.0.1:8080
 # hoặc: .venv/bin/python -m relay_bridge.proxy_a
 ```
+
+Proxy nhận body tới 20 MiB và tự nén ảnh base64 lớn trong `POST /v1/messages` (cạnh dài tối đa 1568 px, JPEG chất lượng 85) trước khi gửi qua EMQX theo gói 30 KiB.
+Tắt nén bằng `--no-compress-images`; chỉnh bằng `--image-max-dim`, `--image-quality`; cỡ gói bằng `--batch-bytes` (mặc định 30720).
 
 Cấu hình Claude Code trỏ vào proxy: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080` (đã đặt trong `~/.claude/settings.json` trên máy này).
 
